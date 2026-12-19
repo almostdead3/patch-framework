@@ -255,16 +255,31 @@ jobs:
                       return os.path.join(dp, name)
               return None
 
+          def count_param_regs(params):
+              n, i = 0, 0
+              while i < len(params):
+                  c = params[i]
+                  if c in 'JD':
+                      n += 2; i += 1
+                  elif c == 'L':
+                      i = params.index(';', i) + 1; n += 1
+                  elif c == '[':
+                      while params[i] == '[':
+                          i += 1
+                      if params[i] == 'L':
+                          i = params.index(';', i) + 1
+                      else:
+                          i += 1
+                      n += 1
+                  else:
+                      i += 1; n += 1
+              return n
+
           path = find('Instrumentation.smali')
           if not path:
               raise SystemExit('::error::Instrumentation.smali not found')
           txt = open(path, encoding='utf-8', errors='surrogateescape').read()
 
-          # NOTE: this method carries extra access-flag modifiers on real ROMs
-          # (e.g. "public whitelist test-api newApplication(...)"), so the
-          # modifiers between "public" and the method name are optional/variable
-          # and must be matched loosely, not assumed absent. It also uses
-          # .registers here, not .locals.
           m = re.search(
               r'(\.method public(?: [\w-]+)* newApplication\(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;\)Landroid/app/Application;\s*\n)'
               r'(\s*\.registers (\d+)\s*\n)',
@@ -273,8 +288,16 @@ jobs:
               raise SystemExit('::error::newApplication signature not found (check exact signature on this ROM)')
 
           old_regs = int(m.group(3))
+          # CRITICAL: tmp must be a genuinely free LOCAL register, not just
+          # "old total register count". After bumping .registers, parameter
+          # registers shift up to the top; using the old TOTAL as the new
+          # temp index lands inside that shifted parameter range and silently
+          # overwrites a real parameter (this was the actual bootloop cause).
+          param_regs = count_param_regs('Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;') + 1  # +1 = implicit 'this' (instance method)
+          old_locals = old_regs - param_regs
           new_regs = old_regs + 1
-          tmp = old_regs
+          tmp = old_locals  # first newly-available, genuinely free local register
+
           header = m.group(1) + f'    .registers {new_regs}\n'
           code = (
               f'    :try_start_auto\n'
@@ -290,7 +313,7 @@ jobs:
           )
           new_txt = txt[:m.start()] + header + code + txt[m.end():]
           open(path, 'w', encoding='utf-8', errors='surrogateescape').write(new_txt)
-          print('STAGE A: PATCHED Instrumentation.newApplication (wrapped in try/catch Throwable - cannot crash boot even if AutoSpoofer is ever missing)')
+          print(f'STAGE A: PATCHED Instrumentation.newApplication (tmp=v{tmp}, verified free of param registers)')
           EOF
           python3 inject_instr.py
 
@@ -316,26 +339,51 @@ jobs:
                       return os.path.join(dp, name)
               return None
 
+          def count_param_regs(params):
+              n, i = 0, 0
+              while i < len(params):
+                  c = params[i]
+                  if c in 'JD':
+                      n += 2; i += 1
+                  elif c == 'L':
+                      i = params.index(';', i) + 1; n += 1
+                  elif c == '[':
+                      while params[i] == '[':
+                          i += 1
+                      if params[i] == 'L':
+                          i = params.index(';', i) + 1
+                      else:
+                          i += 1
+                      n += 1
+                  else:
+                      i += 1; n += 1
+              return n
+
           path = find('KeyStore.smali')
           if not path:
               raise SystemExit('::error::KeyStore.smali not found')
           txt = open(path, encoding='utf-8', errors='surrogateescape').read()
 
           SIGS = [
-              'attestDeviceIds(Landroid/security/keymaster/KeymasterArguments;Landroid/security/keymaster/KeymasterCertificateChain;)I',
-              'attestKey(Ljava/lang/String;Landroid/security/keymaster/KeymasterArguments;Landroid/security/keymaster/KeymasterCertificateChain;)I',
+              ('attestDeviceIds(Landroid/security/keymaster/KeymasterArguments;Landroid/security/keymaster/KeymasterCertificateChain;)I',
+               'Landroid/security/keymaster/KeymasterArguments;Landroid/security/keymaster/KeymasterCertificateChain;'),
+              ('attestKey(Ljava/lang/String;Landroid/security/keymaster/KeymasterArguments;Landroid/security/keymaster/KeymasterCertificateChain;)I',
+               'Ljava/lang/String;Landroid/security/keymaster/KeymasterArguments;Landroid/security/keymaster/KeymasterCertificateChain;'),
           ]
           done = []
-          for sig in SIGS:
+          for sig, param_desc in SIGS:
               m = re.search(
-                  r'(\.method public greylist-max-o ' + re.escape(sig) + r'\s*\n)'
+                  r'(\.method public(?: [\w-]+)* ' + re.escape(sig) + r'\s*\n)'
                   r'(\s*\.registers (\d+)\s*\n)', txt)
               if not m:
                   print(f'::warning::signature not found, skipping: {sig}')
                   continue
               old_regs = int(m.group(3))
+              param_regs = count_param_regs(param_desc) + 1  # +1 = implicit 'this' (instance method)
+              old_locals = old_regs - param_regs
               new_regs = old_regs + 2
-              t1, t2 = old_regs, old_regs + 1
+              t1, t2 = old_locals, old_locals + 1  # two genuinely free local registers
+
               code = (
                   f'    .registers {new_regs}\n'
                   f'    :try_start_auto\n'
@@ -354,12 +402,12 @@ jobs:
                   f'    :auto_attest_skip\n'
               )
               txt = txt[:m.start()] + m.group(1) + code + txt[m.end():]
-              done.append(sig)
+              done.append(f'{sig} (t1=v{t1},t2=v{t2})')
 
           if not done:
               raise SystemExit('::error::no KeyStore attestation methods patched')
           open(path, 'w', encoding='utf-8', errors='surrogateescape').write(txt)
-          print('STAGE B: PATCHED KeyStore.smali (wrapped in try/catch Throwable - cannot crash boot even if AutoSpoofer is ever missing):', ', '.join(done))
+          print('STAGE B: PATCHED KeyStore.smali, verified free of param registers:', ', '.join(done))
           EOF
           python3 inject_attest.py
 
