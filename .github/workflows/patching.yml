@@ -1,0 +1,135 @@
+name: Framework jar - pure unpack/repack test
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_repo:
+        description: "owner/repo to fetch framework.jar from"
+        required: false
+        default: ""
+        type: string
+      release_tag:
+        description: "Release tag holding framework.jar"
+        required: true
+        default: "original"
+        type: string
+      asset_name:
+        description: "Asset file name in the release"
+        required: false
+        default: "framework.jar"
+        type: string
+      api_level:
+        description: "Android API level"
+        required: true
+        default: "30"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  roundtrip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_REPO: ${{ inputs.release_repo != '' && inputs.release_repo || github.repository }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      ASSET_NAME: ${{ inputs.asset_name }}
+      API_LEVEL: ${{ inputs.api_level }}
+    steps:
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Download smali/baksmali
+        run: |
+          set -e
+          mkdir -p tools
+          curl -fsSL -o tools/baksmali.jar "https://github.com/baksmali/smali/releases/download/v2.5.2/baksmali-2.5.2.jar"
+          curl -fsSL -o tools/smali.jar "https://github.com/baksmali/smali/releases/download/v2.5.2/smali-2.5.2.jar"
+
+      - name: Get stock framework.jar
+        run: |
+          set -e
+          mkdir -p work && cd work
+          gh release download "$RELEASE_TAG" -R "$RELEASE_REPO" -p "$ASSET_NAME" -O framework.jar
+          ls -lh framework.jar
+          sha256sum framework.jar
+
+      - name: Round-trip every dex (decompile, reassemble, no changes at all)
+        run: |
+          set -e
+          cd work
+          mkdir -p dex_in dex_out
+          unzip -q -o framework.jar 'classes*.dex' -d dex_in
+          ls dex_in
+
+          : > dex_list.txt
+          for d in dex_in/classes*.dex; do
+            n=$(basename "$d" .dex)
+            echo "$n" >> dex_list.txt
+            echo "== decompile $n =="
+            java -jar ../tools/baksmali.jar d --api "$API_LEVEL" "$d" -o "smali_$n"
+            echo "== reassemble $n (zero edits) =="
+            java -jar ../tools/smali.jar a --api "$API_LEVEL" "smali_$n" -o "dex_out/$n.dex"
+          done
+          cat dex_list.txt
+
+      - name: Repack: update each dex IN PLACE, touch nothing else in the jar
+        run: |
+          set -e
+          cd work
+          cp framework.jar out_framework.jar
+          while read -r n; do
+            echo "Updating $n in place"
+            cp "dex_out/$n.dex" "$n.dex"
+            zip -q -0 -u out_framework.jar "$n.dex"
+            rm "$n.dex"
+          done < dex_list.txt
+          ls -lh out_framework.jar
+
+      - name: Verify nothing else in the jar changed
+        run: |
+          set -e
+          cd work
+          echo "== dex file list before vs after (must be identical) =="
+          unzip -Z1 framework.jar | grep '^classes.*\.dex$' | sort > dex_before.txt
+          unzip -Z1 out_framework.jar | grep '^classes.*\.dex$' | sort > dex_after.txt
+          diff -u dex_before.txt dex_after.txt && echo "OK: same dex file list"
+
+          echo "== full entry list before vs after (order + names must match) =="
+          unzip -Z1 framework.jar > entries_before.txt
+          unzip -Z1 out_framework.jar > entries_after.txt
+          diff -u entries_before.txt entries_after.txt && echo "OK: identical entry order/names"
+
+          echo "== non-dex files must be byte-identical =="
+          mkdir -p extract_before extract_after
+          unzip -q framework.jar -d extract_before
+          unzip -q out_framework.jar -d extract_after
+          fail=0
+          find extract_before -type f ! -name '*.dex' | while read -r f; do
+            rel=${f#extract_before/}
+            if ! cmp -s "$f" "extract_after/$rel"; then
+              echo "DIFFERS: $rel"
+              fail=1
+            fi
+          done
+          echo "(no DIFFERS lines above = all non-dex files untouched)"
+
+          echo "== zip integrity =="
+          unzip -tq out_framework.jar && echo "OK: zip passes integrity test"
+
+      - name: Rename for upload
+        run: |
+          cd work
+          cp out_framework.jar framework-roundtrip.jar
+          sha256sum framework.jar framework-roundtrip.jar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: framework-roundtrip
+          path: work/framework-roundtrip.jar
+          if-no-files-found: error
