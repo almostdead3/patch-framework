@@ -78,7 +78,7 @@ jobs:
           done
           cat dex_list.txt
 
-      - name: Repack: update each dex IN PLACE, touch nothing else in the jar
+      - name: Repack update each dex IN PLACE, touch nothing else in the jar
         run: |
           set -e
           cd work
