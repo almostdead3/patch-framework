@@ -260,17 +260,22 @@ jobs:
               raise SystemExit('::error::Instrumentation.smali not found')
           txt = open(path, encoding='utf-8', errors='surrogateescape').read()
 
+          # NOTE: this method carries extra access-flag modifiers on real ROMs
+          # (e.g. "public whitelist test-api newApplication(...)"), so the
+          # modifiers between "public" and the method name are optional/variable
+          # and must be matched loosely, not assumed absent. It also uses
+          # .registers here, not .locals.
           m = re.search(
-              r'(\.method public newApplication\(' + re.escape('Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;') + r'\)Landroid/app/Application;\s*\n)'
-              r'(\s*\.locals (\d+)\s*\n)',
+              r'(\.method public(?: [\w-]+)* newApplication\(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;\)Landroid/app/Application;\s*\n)'
+              r'(\s*\.registers (\d+)\s*\n)',
               txt)
           if not m:
               raise SystemExit('::error::newApplication signature not found (check exact signature on this ROM)')
 
-          old_locals = int(m.group(3))
-          new_locals = old_locals + 1
-          tmp = old_locals
-          header = m.group(1) + f'    .locals {new_locals}\n'
+          old_regs = int(m.group(3))
+          new_regs = old_regs + 1
+          tmp = old_regs
+          header = m.group(1) + f'    .registers {new_regs}\n'
           code = (
               f'    :try_start_auto\n'
               f'    invoke-virtual {{p3}}, Landroid/content/Context;->getPackageName()Ljava/lang/String;\n'
