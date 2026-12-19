@@ -1,4 +1,4 @@
-name: Framework jar - pure unpack/repack test
+name: Framework jar - single-dex round-trip test (source-built smali)
 
 on:
   workflow_dispatch:
@@ -23,6 +23,11 @@ on:
         required: true
         default: "30"
         type: string
+      target_dex:
+        description: "The ONLY dex file to decompile+reassemble (all others stay untouched)"
+        required: true
+        default: "classes2.dex"
+        type: string
 
 permissions:
   contents: read
@@ -37,6 +42,7 @@ jobs:
       RELEASE_TAG: ${{ inputs.release_tag }}
       ASSET_NAME: ${{ inputs.asset_name }}
       API_LEVEL: ${{ inputs.api_level }}
+      TARGET_DEX: ${{ inputs.target_dex }}
     steps:
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -44,12 +50,16 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Download smali/baksmali
+      - name: Build smali/baksmali from source (current, not the old 2.5.2 release)
         run: |
           set -e
-          mkdir -p tools
-          curl -fsSL -o tools/baksmali.jar "https://github.com/baksmali/smali/releases/download/v2.5.2/baksmali-2.5.2.jar"
-          curl -fsSL -o tools/smali.jar "https://github.com/baksmali/smali/releases/download/v2.5.2/smali-2.5.2.jar"
+          git clone --depth 1 https://github.com/google/smali.git smali-src
+          cd smali-src
+          ./gradlew :smali:fatJar :baksmali:fatJar --no-daemon
+          mkdir -p ../tools
+          find . -name "smali-*.jar" -path "*build/libs*" -exec cp {} ../tools/smali.jar \;
+          find . -name "baksmali-*.jar" -path "*build/libs*" -exec cp {} ../tools/baksmali.jar \;
+          ls -lh ../tools
 
       - name: Get stock framework.jar
         run: |
@@ -59,45 +69,42 @@ jobs:
           ls -lh framework.jar
           sha256sum framework.jar
 
-      - name: Round-trip every dex (decompile, reassemble, no changes at all)
+      - name: List dex entries (confirm TARGET_DEX exists)
         run: |
           set -e
           cd work
-          mkdir -p dex_in dex_out
-          unzip -q -o framework.jar 'classes*.dex' -d dex_in
-          ls dex_in
+          unzip -Z1 framework.jar | grep '\.dex$' | sort
+          unzip -Z1 framework.jar | grep -qx "$TARGET_DEX" || { echo "::error::$TARGET_DEX not found in jar"; exit 1; }
 
-          : > dex_list.txt
-          for d in dex_in/classes*.dex; do
-            n=$(basename "$d" .dex)
-            echo "$n" >> dex_list.txt
-            echo "== decompile $n =="
-            java -jar ../tools/baksmali.jar d --api "$API_LEVEL" "$d" -o "smali_$n"
-            echo "== reassemble $n (zero edits) =="
-            java -jar ../tools/smali.jar a --api "$API_LEVEL" "smali_$n" -o "dex_out/$n.dex"
-          done
-          cat dex_list.txt
+      - name: "Round-trip ONLY target_dex (every other dex stays completely untouched)"
+        run: |
+          set -e
+          cd work
+          mkdir -p dex_in
+          unzip -q -o framework.jar "$TARGET_DEX" -d dex_in
+          n="${TARGET_DEX%.dex}"
+          echo "== decompile $TARGET_DEX =="
+          java -jar ../tools/baksmali.jar d --api "$API_LEVEL" "dex_in/$TARGET_DEX" -o "smali_$n"
+          echo "== reassemble $TARGET_DEX (zero edits) =="
+          java -jar ../tools/smali.jar a --api "$API_LEVEL" "smali_$n" -o "$TARGET_DEX"
+          ls -lh "$TARGET_DEX"
 
-      - name: Repack update each dex IN PLACE, touch nothing else in the jar
+      - name: "Repack: update ONLY target_dex in place, touch nothing else"
         run: |
           set -e
           cd work
           cp framework.jar out_framework.jar
-          while read -r n; do
-            echo "Updating $n in place"
-            cp "dex_out/$n.dex" "$n.dex"
-            zip -q -0 -u out_framework.jar "$n.dex"
-            rm "$n.dex"
-          done < dex_list.txt
+          zip -q -0 -u out_framework.jar "$TARGET_DEX"
+          rm "$TARGET_DEX"
           ls -lh out_framework.jar
 
-      - name: Verify nothing else in the jar changed
+      - name: "Verify nothing else in the jar changed"
         run: |
           set -e
           cd work
           echo "== dex file list before vs after (must be identical) =="
-          unzip -Z1 framework.jar | grep '^classes.*\.dex$' | sort > dex_before.txt
-          unzip -Z1 out_framework.jar | grep '^classes.*\.dex$' | sort > dex_after.txt
+          unzip -Z1 framework.jar | grep '\.dex$' | sort > dex_before.txt
+          unzip -Z1 out_framework.jar | grep '\.dex$' | sort > dex_after.txt
           diff -u dex_before.txt dex_after.txt && echo "OK: same dex file list"
 
           echo "== full entry list before vs after (order + names must match) =="
@@ -105,19 +112,28 @@ jobs:
           unzip -Z1 out_framework.jar > entries_after.txt
           diff -u entries_before.txt entries_after.txt && echo "OK: identical entry order/names"
 
-          echo "== non-dex files must be byte-identical =="
+          echo "== every file EXCEPT target_dex must be byte-identical =="
           mkdir -p extract_before extract_after
           unzip -q framework.jar -d extract_before
           unzip -q out_framework.jar -d extract_after
-          fail=0
-          find extract_before -type f ! -name '*.dex' | while read -r f; do
+          find extract_before -type f | while read -r f; do
             rel=${f#extract_before/}
+            if [ "$rel" = "$TARGET_DEX" ]; then
+              continue
+            fi
             if ! cmp -s "$f" "extract_after/$rel"; then
-              echo "DIFFERS: $rel"
-              fail=1
+              echo "::error::DIFFERS (should not!): $rel"
+              exit 1
             fi
           done
-          echo "(no DIFFERS lines above = all non-dex files untouched)"
+          echo "OK: every file except $TARGET_DEX is byte-identical"
+
+          echo "== $TARGET_DEX did actually change (sanity check the round-trip ran) =="
+          if cmp -s "extract_before/$TARGET_DEX" "extract_after/$TARGET_DEX"; then
+            echo "::warning::$TARGET_DEX is byte-identical before/after - round-trip may not have run"
+          else
+            echo "OK: $TARGET_DEX bytes differ (re-encoded by smali/baksmali as expected)"
+          fi
 
           echo "== zip integrity =="
           unzip -tq out_framework.jar && echo "OK: zip passes integrity test"
@@ -125,11 +141,11 @@ jobs:
       - name: Rename for upload
         run: |
           cd work
-          cp out_framework.jar framework-roundtrip.jar
-          sha256sum framework.jar framework-roundtrip.jar
+          cp out_framework.jar framework-roundtrip-single-dex.jar
+          sha256sum framework.jar framework-roundtrip-single-dex.jar
 
       - uses: actions/upload-artifact@v4
         with:
-          name: framework-roundtrip
-          path: work/framework-roundtrip.jar
+          name: framework-roundtrip-single-dex
+          path: work/framework-roundtrip-single-dex.jar
           if-no-files-found: error
