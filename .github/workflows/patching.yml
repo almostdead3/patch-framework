@@ -1,17 +1,12 @@
-name: Port Baikal framework features (single-dex patch, proven-boot method)
+name: Port Baikal framework features (self-contained spoofer, no Baikal deps)
 
 on:
   workflow_dispatch:
     inputs:
       release_repo:
-        description: "owner/repo to fetch both jars from"
+        description: "owner/repo to fetch framework.jar from"
         required: false
         default: ""
-        type: string
-      src_tag:
-        description: "Release tag holding framework1.jar (baikalos source)"
-        required: true
-        default: "bos"
         type: string
       tgt_tag:
         description: "Release tag holding framework.jar (target to patch)"
@@ -24,15 +19,11 @@ on:
         default: "30"
         type: string
       enable_instr:
-        description: "Stage A: Instrumentation -> BaikalSpoofer hook (classes.dex only)"
+        description: "Stage A: Instrumentation -> AutoSpoofer hook (classes.dex only)"
         type: boolean
         default: true
       enable_keystore:
         description: "Stage B: KeyStore attestation-block hook (classes2.dex only)"
-        type: boolean
-        default: true
-      enable_spoof:
-        description: "Stage C: add baikalos classes + permanent per-app spoof (classes4.dex only)"
         type: boolean
         default: true
       auto_packages:
@@ -54,7 +45,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_REPO: ${{ inputs.release_repo != '' && inputs.release_repo || github.repository }}
-      SRC_TAG: ${{ inputs.src_tag }}
       TGT_TAG: ${{ inputs.tgt_tag }}
       API_LEVEL: ${{ inputs.api_level }}
       AUTO_PACKAGES: ${{ inputs.auto_packages }}
@@ -65,95 +55,245 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: "Build smali/baksmali from source (current, proven to boot - never the old 2.5.2 jars)"
+      - name: "Build smali/baksmali from source (proven to boot)"
         run: |
           set -e
           git clone --depth 1 https://github.com/google/smali.git smali-src
           cd smali-src
           ./gradlew :smali:fatJar :baksmali:fatJar --no-daemon
-
-          echo "== all jars produced =="
-          find . -path "*/build/libs/*.jar" | sort
-
           SMALI_JAR=$(find . -path "*/build/libs/smali-*-fat.jar" | head -n1)
           BAKSMALI_JAR=$(find . -path "*/build/libs/baksmali-*-fat.jar" | head -n1)
-
-          if [ -z "$SMALI_JAR" ] || [ -z "$BAKSMALI_JAR" ]; then
-            echo "::error::could not locate the -fat.jar builds"
-            exit 1
-          fi
-
+          [ -n "$SMALI_JAR" ] && [ -n "$BAKSMALI_JAR" ] || { echo "::error::fat jars not found"; exit 1; }
           mkdir -p ../tools
           cp "$SMALI_JAR" ../tools/smali.jar
           cp "$BAKSMALI_JAR" ../tools/baksmali.jar
           cd ..
-
-          echo "== sanity: both jars must actually run =="
           java -jar tools/smali.jar --version
           java -jar tools/baksmali.jar --version
-          ls -lh tools
 
-      - name: Download jars
+      - name: Download target jar
         run: |
           set -e
           mkdir -p work
-          gh release download "$SRC_TAG" -R "$RELEASE_REPO" -p "framework1.jar" -O work/framework1.jar --clobber
-          gh release download "$TGT_TAG" -R "$RELEASE_REPO" -p "framework.jar"  -O work/framework.jar  --clobber
+          gh release download "$TGT_TAG" -R "$RELEASE_REPO" -p "framework.jar" -O work/framework.jar --clobber
           cd work
-          sha256sum framework1.jar framework.jar
-          echo "== dex entries in target jar =="
+          sha256sum framework.jar
+          echo "== dex entries =="
           unzip -Z1 framework.jar | grep '\.dex$' | sort
 
-      - name: "STAGE A: Instrumentation -> BaikalSpoofer hook (classes.dex ONLY)"
+      - name: "STAGE C: write a brand-new, fully self-contained AutoSpoofer class (classes4.dex ONLY, zero Baikal/vendor dependencies)"
+        run: |
+          set -e
+          cd work
+          D=classes4.dex
+          unzip -q -o framework.jar "$D" -d dex_in
+          java -jar ../tools/baksmali.jar d --api "$API_LEVEL" "dex_in/$D" -o tgt_smali
+
+          cat > gen_autospoofer.py <<'PYEOF'
+          import os
+
+          PKGS = [p.strip() for p in os.environ.get('AUTO_PACKAGES', '').split(',') if p.strip()]
+          MODEL = os.environ.get('SPOOF_MODEL', 'Pixel 6 Pro')
+
+          pkg_check = []
+          if PKGS:
+              pkg_check.append('    if-nez p0, :auto_cont')
+              pkg_check.append('    goto :auto_no')
+              pkg_check.append('    :auto_cont')
+              for i, p in enumerate(PKGS):
+                  pkg_check.append(f'    const-string v1, "{p}"')
+                  pkg_check.append('    invoke-virtual {v1, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z')
+                  pkg_check.append('    move-result v1')
+                  pkg_check.append(f'    if-nez v1, :auto_yes_{i}')
+              pkg_check.append('    goto :auto_no')
+              for i in range(len(PKGS)):
+                  pkg_check.append(f'    :auto_yes_{i}')
+          match_body = '\n'.join(pkg_check)
+
+          SMALI = f'''.class public Lcom/android/internal/baikalos/AutoSpoofer;
+.super Ljava/lang/Object;
+.source "AutoSpoofer.java"
+
+
+# static fields
+.field private static volatile sHideDevMode:Z
+
+.field private static volatile sPreventHwKeyAttestation:Z
+
+
+# direct methods
+.method static constructor <clinit>()V
+    .registers 1
+
+    const/4 v0, 0x0
+
+    sput-boolean v0, Lcom/android/internal/baikalos/AutoSpoofer;->sHideDevMode:Z
+
+    sput-boolean v0, Lcom/android/internal/baikalos/AutoSpoofer;->sPreventHwKeyAttestation:Z
+
+    return-void
+.end method
+
+.method public constructor <init>()V
+    .registers 1
+
+    invoke-direct {{p0}}, Ljava/lang/Object;-><init>()V
+
+    return-void
+.end method
+
+.method public static isHideDevMode()Z
+    .registers 1
+
+    sget-boolean v0, Lcom/android/internal/baikalos/AutoSpoofer;->sHideDevMode:Z
+
+    return v0
+.end method
+
+.method public static isPreventHwKeyAttestation()Z
+    .registers 1
+
+    sget-boolean v0, Lcom/android/internal/baikalos/AutoSpoofer;->sPreventHwKeyAttestation:Z
+
+    return v0
+.end method
+
+.method private static setBuildField(Ljava/lang/String;Ljava/lang/String;)V
+    .registers 4
+
+    :try_start_0
+    const-class v0, Landroid/os/Build;
+
+    invoke-virtual {{v0, p0}}, Ljava/lang/Class;->getDeclaredField(Ljava/lang/String;)Ljava/lang/reflect/Field;
+
+    move-result-object v0
+
+    const/4 v1, 0x1
+
+    invoke-virtual {{v0, v1}}, Ljava/lang/reflect/Field;->setAccessible(Z)V
+
+    const/4 v1, 0x0
+
+    invoke-virtual {{v0, v1, p1}}, Ljava/lang/reflect/Field;->set(Ljava/lang/Object;Ljava/lang/Object;)V
+
+    const/4 p1, 0x0
+
+    invoke-virtual {{v0, p1}}, Ljava/lang/reflect/Field;->setAccessible(Z)V
+    :try_end_12
+    .catch Ljava/lang/Throwable; {{:try_start_0 .. :try_end_12}} :catch_13
+
+    goto :goto_15
+
+    :catch_13
+    move-exception p1
+
+    :goto_15
+    return-void
+.end method
+
+# this is the ONLY entry point other code calls into - it does the package
+# check and, if matched, forces the two booleans + Build.MODEL. No Settings
+# lookup, no Baikal profile storage, no vendor HAL, no other class touched.
+.method public static maybeAutoSpoof(Ljava/lang/String;)V
+    .registers 2
+
+{match_body if PKGS else "    goto :auto_yes_force"}
+
+    :auto_no
+    return-void
+
+{":auto_yes_force" if not PKGS else ""}
+    const/4 v0, 0x1
+
+    sput-boolean v0, Lcom/android/internal/baikalos/AutoSpoofer;->sHideDevMode:Z
+
+    sput-boolean v0, Lcom/android/internal/baikalos/AutoSpoofer;->sPreventHwKeyAttestation:Z
+
+    const-string v0, "MODEL"
+
+    const-string v1, "{MODEL}"
+
+    invoke-static {{v0, v1}}, Lcom/android/internal/baikalos/AutoSpoofer;->setBuildField(Ljava/lang/String;Ljava/lang/String;)V
+
+    return-void
+.end method
+'''
+
+          out_dir = 'tgt_smali/com/android/internal/baikalos'
+          os.makedirs(out_dir, exist_ok=True)
+          with open(os.path.join(out_dir, 'AutoSpoofer.smali'), 'w') as f:
+              f.write(SMALI)
+          print('STAGE C: wrote self-contained AutoSpoofer.smali, forcing for:', PKGS or 'ALL APPS')
+          PYEOF
+          python3 gen_autospoofer.py
+
+          java -jar ../tools/smali.jar a --api "$API_LEVEL" tgt_smali -o "$D"
+          python3 -c "
+          import struct
+          d=open('$D','rb').read()
+          print('classes4 methods', struct.unpack('<I',d[88:92])[0], 'fields', struct.unpack('<I',d[80:84])[0])
+          "
+          ls -lh "$D"
+          rm -rf dex_in tgt_smali
+
+      - name: "STAGE A: Instrumentation -> AutoSpoofer hook (classes.dex ONLY)"
         if: ${{ inputs.enable_instr == true }}
         run: |
           set -e
           cd work
           D=classes.dex
-          mkdir -p dex_in
-          unzip -q -o framework1.jar "$D" -d src_dex_in
-          unzip -q -o framework.jar  "$D" -d dex_in
-          java -jar ../tools/baksmali.jar d --api "$API_LEVEL" "src_dex_in/$D" -o src_smali
-          java -jar ../tools/baksmali.jar d --api "$API_LEVEL" "dex_in/$D"     -o tgt_smali
+          unzip -q -o framework.jar "$D" -d dex_in
+          java -jar ../tools/baksmali.jar d --api "$API_LEVEL" "dex_in/$D" -o tgt_smali
 
-          cat > merge_instr.py <<'EOF'
-          import os, re, difflib
+          cat > inject_instr.py <<'EOF'
+          import os, re
 
-          RX = re.compile(r'baikalos', re.I)
-
-          def find(root, name):
-              for dp, _, fs in os.walk(root):
+          def find(name):
+              for dp, _, fs in os.walk('tgt_smali'):
                   if name in fs:
                       return os.path.join(dp, name)
               return None
 
-          sp = find('src_smali', 'Instrumentation.smali')
-          tp = find('tgt_smali', 'Instrumentation.smali')
-          if not sp or not tp:
-              raise SystemExit('::error::Instrumentation.smali not found in classes.dex')
+          path = find('Instrumentation.smali')
+          if not path:
+              raise SystemExit('::error::Instrumentation.smali not found')
+          txt = open(path, encoding='utf-8', errors='surrogateescape').read()
 
-          s = open(sp, encoding='utf-8', errors='surrogateescape').read()
-          t = open(tp, encoding='utf-8', errors='surrogateescape').read()
-          t_l, s_l = t.splitlines(True), s.splitlines(True)
-          out = []
-          for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, t_l, s_l, autojunk=False).get_opcodes():
-              if tag == 'equal':
-                  out += t_l[i1:i2]
-              elif RX.search(''.join(s_l[j1:j2])):
-                  out += s_l[j1:j2]
-              else:
-                  out += t_l[i1:i2]
-          new = ''.join(out)
-          if 'BaikalSpoofer;->maybeSpoofProperties' not in new:
-              raise SystemExit('::error::maybeSpoofProperties call did not merge into Instrumentation')
-          open(tp, 'w', encoding='utf-8', errors='surrogateescape').write(new)
-          print('STAGE A: PATCHED Instrumentation.smali')
+          # Hook the very start of newApplication(ClassLoader, String, Context) -
+          # a stable, always-called entry point with the package/context we need.
+          SIG = 'newApplication(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;)Landroid/app/Application;'
+          m = re.search(
+              r'(\.method public newApplication\(' + re.escape('Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;') + r'\)Landroid/app/Application;\s*\n)'
+              r'(\s*\.locals (\d+)\s*\n)',
+              txt)
+          if not m:
+              raise SystemExit('::error::newApplication signature not found (check exact signature on this ROM)')
+
+          old_locals = int(m.group(3))
+          new_locals = old_locals + 1
+          tmp = old_locals
+          header = m.group(1) + f'    .locals {new_locals}\n'
+          code = (
+              f'    :try_start_auto\n'
+              f'    invoke-virtual {{p3}}, Landroid/content/Context;->getPackageName()Ljava/lang/String;\n'
+              f'    move-result-object v{tmp}\n'
+              f'    invoke-static {{v{tmp}}}, Lcom/android/internal/baikalos/AutoSpoofer;->maybeAutoSpoof(Ljava/lang/String;)V\n'
+              f'    :try_end_auto\n'
+              f'    .catch Ljava/lang/Throwable; {{:try_start_auto .. :try_end_auto}} :catch_auto\n'
+              f'    goto :auto_cont\n'
+              f'    :catch_auto\n'
+              f'    move-exception v{tmp}\n'
+              f'    :auto_cont\n'
+          )
+          new_txt = txt[:m.start()] + header + code + txt[m.end():]
+          open(path, 'w', encoding='utf-8', errors='surrogateescape').write(new_txt)
+          print('STAGE A: PATCHED Instrumentation.newApplication (wrapped in try/catch Throwable - cannot crash boot even if AutoSpoofer is ever missing)')
           EOF
-          python3 merge_instr.py
+          python3 inject_instr.py
 
           java -jar ../tools/smali.jar a --api "$API_LEVEL" tgt_smali -o "$D"
           ls -lh "$D"
-          rm -rf src_dex_in dex_in src_smali tgt_smali
+          rm -rf dex_in tgt_smali
 
       - name: "STAGE B: KeyStore attestation-block hook (classes2.dex ONLY)"
         if: ${{ inputs.enable_keystore == true }}
@@ -175,7 +315,7 @@ jobs:
 
           path = find('KeyStore.smali')
           if not path:
-              raise SystemExit('::error::KeyStore.smali not found in classes2.dex')
+              raise SystemExit('::error::KeyStore.smali not found')
           txt = open(path, encoding='utf-8', errors='surrogateescape').read()
 
           SIGS = [
@@ -195,8 +335,16 @@ jobs:
               t1, t2 = old_regs, old_regs + 1
               code = (
                   f'    .registers {new_regs}\n'
-                  f'    invoke-static {{}}, Lcom/android/internal/baikalos/BaikalSpoofer;->isPreventHwKeyAttestation()Z\n'
+                  f'    :try_start_auto\n'
+                  f'    invoke-static {{}}, Lcom/android/internal/baikalos/AutoSpoofer;->isPreventHwKeyAttestation()Z\n'
                   f'    move-result v{t1}\n'
+                  f'    goto :auto_checked\n'
+                  f'    :catch_auto\n'
+                  f'    move-exception v{t1}\n'
+                  f'    const/4 v{t1}, 0x0\n'
+                  f'    :auto_checked\n'
+                  f'    :try_end_auto\n'
+                  f'    .catch Ljava/lang/Throwable; {{:try_start_auto .. :try_end_auto}} :catch_auto\n'
                   f'    if-eqz v{t1}, :auto_attest_skip\n'
                   f'    const/16 v{t2}, -0x64\n'
                   f'    return v{t2}\n'
@@ -208,135 +356,13 @@ jobs:
           if not done:
               raise SystemExit('::error::no KeyStore attestation methods patched')
           open(path, 'w', encoding='utf-8', errors='surrogateescape').write(txt)
-          print('STAGE B: PATCHED KeyStore.smali:', ', '.join(done))
+          print('STAGE B: PATCHED KeyStore.smali (wrapped in try/catch Throwable - cannot crash boot even if AutoSpoofer is ever missing):', ', '.join(done))
           EOF
           python3 inject_attest.py
 
           java -jar ../tools/smali.jar a --api "$API_LEVEL" tgt_smali -o "$D"
           ls -lh "$D"
           rm -rf dex_in tgt_smali
-
-      - name: "STAGE C: add baikalos classes + permanent per-app spoof (classes4.dex ONLY)"
-        if: ${{ inputs.enable_spoof == true }}
-        run: |
-          set -e
-          cd work
-          D=classes4.dex
-          SD=classes3.dex
-          # new baikalos classes live in framework1's classes3.dex; copy them into
-          # the target's classes4.dex (which has the most free ids) - nothing else
-          # in classes4 is touched except this addition.
-          unzip -q -o framework1.jar "$SD" -d src_dex_in
-          unzip -q -o framework.jar  "$D"  -d dex_in
-          java -jar ../tools/baksmali.jar d --api "$API_LEVEL" "src_dex_in/$SD" -o src_smali
-          java -jar ../tools/baksmali.jar d --api "$API_LEVEL" "dex_in/$D"      -o tgt_smali
-
-          cat > port_and_spoof.py <<'EOF'
-          import os, re, shutil
-
-          RX = re.compile(r'baikalos', re.I)
-
-          def index(root):
-              idx = {}
-              for dp, _, fs in os.walk(root):
-                  for f in fs:
-                      if f.endswith('.smali'):
-                          full = os.path.join(dp, f)
-                          rel = os.path.relpath(full, root)
-                          idx[rel] = full
-              return idx
-
-          src = index('src_smali')
-          tgt = index('tgt_smali')
-
-          copied = []
-          for rel, spath in sorted(src.items()):
-              if not RX.search(rel):
-                  continue
-              if rel in tgt:
-                  continue
-              dst = os.path.join('tgt_smali', rel)
-              os.makedirs(os.path.dirname(dst), exist_ok=True)
-              shutil.copy(spath, dst)
-              copied.append(rel)
-
-          if not copied:
-              raise SystemExit('::error::no baikalos classes found to copy')
-          print('STAGE C: copied', len(copied), 'baikalos classes into classes4')
-
-          PKGS = [p.strip() for p in os.environ.get('AUTO_PACKAGES', '').split(',') if p.strip()]
-          MODEL = os.environ.get('SPOOF_MODEL', 'Pixel 6 Pro')
-
-          path = None
-          for dp, _, fs in os.walk('tgt_smali'):
-              if 'BaikalSpoofer.smali' in fs:
-                  path = os.path.join(dp, 'BaikalSpoofer.smali')
-                  break
-          if not path:
-              raise SystemExit('::error::BaikalSpoofer.smali not found after copy')
-
-          txt = open(path, encoding='utf-8', errors='surrogateescape').read()
-          m = re.search(
-              r'(\.method private static blacklist maybeSpoofDevice\(Ljava/lang/String;Landroid/content/Context;\)V\s*\n)'
-              r'(\s*\.registers (\d+)\s*\n)',
-              txt)
-          if not m:
-              raise SystemExit('::error::maybeSpoofDevice signature not found')
-
-          orig_regs = int(m.group(3))
-          new_regs = max(orig_regs, 13)
-          header = m.group(1) + f'    .registers {new_regs}\n'
-          body = []
-
-          if PKGS:
-              body.append('    if-nez p0, :auto_cont')
-              body.append('    goto :auto_skip')
-              body.append('    :auto_cont')
-              for i, p in enumerate(PKGS):
-                  body.append(f'    const-string v9, "{p}"')
-                  body.append('    invoke-virtual {v9, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z')
-                  body.append('    move-result v9')
-                  body.append(f'    if-nez v9, :auto_force_{i}')
-              body.append('    goto :auto_skip')
-              for i in range(len(PKGS)):
-                  body.append(f'    :auto_force_{i}')
-              body.append('    const/4 v10, 0x1')
-              body.append('    sput-boolean v10, Lcom/android/internal/baikalos/BaikalSpoofer;->sHideDevMode:Z')
-              body.append('    sput-boolean v10, Lcom/android/internal/baikalos/BaikalSpoofer;->sPreventHwKeyAttestation:Z')
-              body.append('    const-string v9, "MODEL"')
-              body.append(f'    const-string v10, "{MODEL}"')
-              body.append('    invoke-static {v9, v10}, Lcom/android/internal/baikalos/BaikalSpoofer;->setBuildField(Ljava/lang/String;Ljava/lang/String;)V')
-              body.append('    return-void')
-              body.append('    :auto_skip')
-          else:
-              body.append('    const/4 v10, 0x1')
-              body.append('    sput-boolean v10, Lcom/android/internal/baikalos/BaikalSpoofer;->sHideDevMode:Z')
-              body.append('    sput-boolean v10, Lcom/android/internal/baikalos/BaikalSpoofer;->sPreventHwKeyAttestation:Z')
-              body.append('    const-string v9, "MODEL"')
-              body.append(f'    const-string v10, "{MODEL}"')
-              body.append('    invoke-static {v9, v10}, Lcom/android/internal/baikalos/BaikalSpoofer;->setBuildField(Ljava/lang/String;Ljava/lang/String;)V')
-              body.append('    return-void')
-
-          injected = header + '\n'.join(body) + '\n'
-          new_txt = txt[:m.start()] + injected + txt[m.end():]
-          open(path, 'w', encoding='utf-8', errors='surrogateescape').write(new_txt)
-          print(f'STAGE C: BaikalSpoofer.maybeSpoofDevice patched for: {PKGS or "ALL APPS"}')
-          EOF
-          python3 port_and_spoof.py
-
-          echo "== id counts before reassembling (must stay under 65536) =="
-          java -jar ../tools/smali.jar a --api "$API_LEVEL" tgt_smali -o "$D"
-          python3 -c "
-          import struct
-          d=open('$D','rb').read()
-          methods=struct.unpack('<I',d[88:92])[0]
-          fields=struct.unpack('<I',d[80:84])[0]
-          types=struct.unpack('<I',d[64:68])[0]
-          print('classes4 methods',methods,'fields',fields,'types',types)
-          assert methods<65536 and fields<65536 and types<65536, 'OVERFLOW'
-          "
-          ls -lh "$D"
-          rm -rf src_dex_in dex_in src_smali tgt_smali
 
       - name: "Repack: update ONLY the dex files actually touched, in place"
         run: |
@@ -352,7 +378,7 @@ jobs:
           done
           ls -lh out_framework.jar
 
-      - name: "Verify everything untouched is byte-identical, touched dex actually changed"
+      - name: "Verify everything untouched is byte-identical"
         run: |
           set -e
           cd work
@@ -375,18 +401,14 @@ jobs:
             for t in $TOUCHED; do
               [ "$rel" = "$t" ] && skip=1
             done
-            if [ "$skip" = "1" ]; then
-              continue
-            fi
+            if [ "$skip" = "1" ]; then continue; fi
             if ! cmp -s "$f" "extract_after/$rel"; then
               echo "::error::DIFFERS (should not!): $rel"
               exit 1
             fi
           done
           echo "OK: every untouched file is byte-identical to stock"
-
           unzip -tq out_framework.jar && echo "OK: zip passes integrity test"
-          sha256sum framework.jar out_framework.jar
 
       - name: Final rename
         run: |
@@ -397,6 +419,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: patched-framework
-          path: |
-            work/framework-patched.jar
+          path: work/framework-patched.jar
           if-no-files-found: error
