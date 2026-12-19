@@ -56,10 +56,43 @@ jobs:
           git clone --depth 1 https://github.com/google/smali.git smali-src
           cd smali-src
           ./gradlew :smali:fatJar :baksmali:fatJar --no-daemon
+
+          echo "== all jars produced =="
+          find . -path "*/build/libs/*.jar" | sort
+
           mkdir -p ../tools
-          find . -name "smali-*.jar" -path "*build/libs*" -exec cp {} ../tools/smali.jar \;
-          find . -name "baksmali-*.jar" -path "*build/libs*" -exec cp {} ../tools/baksmali.jar \;
-          ls -lh ../tools
+
+          pick_runnable_jar() {
+            # $1 = glob pattern fragment to narrow candidates (e.g. "smali" or "baksmali")
+            for j in $(find . -path "*/build/libs/*${1}*.jar" | sort); do
+              if unzip -p "$j" META-INF/MANIFEST.MF 2>/dev/null | grep -qi '^Main-Class:'; then
+                echo "$j"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          SMALI_JAR=$(pick_runnable_jar smali/smali)
+          BAKSMALI_JAR=$(pick_runnable_jar baksmali/baksmali)
+
+          if [ -z "$SMALI_JAR" ]; then
+            SMALI_JAR=$(pick_runnable_jar smali) || { echo "::error::no runnable smali jar found"; exit 1; }
+          fi
+          if [ -z "$BAKSMALI_JAR" ]; then
+            BAKSMALI_JAR=$(pick_runnable_jar baksmali) || { echo "::error::no runnable baksmali jar found"; exit 1; }
+          fi
+
+          echo "Using smali jar:    $SMALI_JAR"
+          echo "Using baksmali jar:  $BAKSMALI_JAR"
+          cp "$SMALI_JAR" ../tools/smali.jar
+          cp "$BAKSMALI_JAR" ../tools/baksmali.jar
+          cd ..
+
+          echo "== sanity: both jars must actually run =="
+          java -jar tools/smali.jar --version
+          java -jar tools/baksmali.jar --version
+          ls -lh tools
 
       - name: Get stock framework.jar
         run: |
