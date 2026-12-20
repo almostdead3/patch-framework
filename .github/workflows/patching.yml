@@ -1,4 +1,4 @@
-name: Port Baikal framework features (self-contained spoofer, no Baikal deps)
+name: Port Baikal framework features (self-contained spoofer, verified registers, no Baikal deps)
 
 on:
   workflow_dispatch:
@@ -26,14 +26,38 @@ on:
         description: "Stage B: KeyStore attestation-block hook (classes2.dex only)"
         type: boolean
         default: true
+      enable_spoof:
+        description: "Stage C: write AutoSpoofer class into classes4.dex"
+        type: boolean
+        default: true
       auto_packages:
-        description: "Comma-separated packages to force-spoof (empty = force for ALL apps)"
+        description: "Comma-separated packages to force-spoof (required, at least one)"
         type: string
         default: "com.something.app,com.xyz.app,com.abcd.app"
       spoof_model:
-        description: "Build.MODEL to spoof"
+        description: "Build.MODEL to spoof (blank = don't touch)"
         type: string
         default: "Pixel 6 Pro"
+      spoof_manufacturer:
+        description: "Build.MANUFACTURER to spoof (blank = don't touch)"
+        type: string
+        default: "Google"
+      spoof_brand:
+        description: "Build.BRAND to spoof (blank = don't touch)"
+        type: string
+        default: "google"
+      spoof_device:
+        description: "Build.DEVICE to spoof (blank = don't touch)"
+        type: string
+        default: "raven"
+      spoof_product:
+        description: "Build.PRODUCT to spoof (blank = don't touch)"
+        type: string
+        default: "raven"
+      spoof_fingerprint:
+        description: "Build.FINGERPRINT to spoof (blank = don't touch)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -49,6 +73,11 @@ jobs:
       API_LEVEL: ${{ inputs.api_level }}
       AUTO_PACKAGES: ${{ inputs.auto_packages }}
       SPOOF_MODEL: ${{ inputs.spoof_model }}
+      SPOOF_MANUFACTURER: ${{ inputs.spoof_manufacturer }}
+      SPOOF_BRAND: ${{ inputs.spoof_brand }}
+      SPOOF_DEVICE: ${{ inputs.spoof_device }}
+      SPOOF_PRODUCT: ${{ inputs.spoof_product }}
+      SPOOF_FINGERPRINT: ${{ inputs.spoof_fingerprint }}
     steps:
       - uses: actions/setup-java@v4
         with:
@@ -81,7 +110,7 @@ jobs:
           echo "== dex entries =="
           unzip -Z1 framework.jar | grep '\.dex$' | sort
 
-      - name: "STAGE C: write a brand-new, fully self-contained AutoSpoofer class (classes4.dex ONLY, zero Baikal/vendor dependencies, with logcat markers)"
+      - name: "STAGE C: write AutoSpoofer (model/manufacturer/brand/device/product/fingerprint spoof, permanent for selected apps, zero Baikal/vendor dependencies)"
         if: ${{ inputs.enable_spoof == true }}
         run: |
           set -e
@@ -91,24 +120,45 @@ jobs:
           java -jar ../tools/baksmali.jar d --api "$API_LEVEL" "dex_in/$D" -o tgt_smali
 
           cat > gen_autospoofer.py <<'PYEOF'
-          import os, textwrap
+          import os, textwrap, json
 
           PKGS = [p.strip() for p in os.environ.get('AUTO_PACKAGES', '').split(',') if p.strip()]
-          MODEL = os.environ.get('SPOOF_MODEL', 'Pixel 6 Pro')
+          if not PKGS:
+              raise SystemExit('::error::AUTO_PACKAGES must list at least one package for this version')
+
+          FIELDS = {
+              "MODEL": os.environ.get('SPOOF_MODEL', ''),
+              "MANUFACTURER": os.environ.get('SPOOF_MANUFACTURER', ''),
+              "BRAND": os.environ.get('SPOOF_BRAND', ''),
+              "DEVICE": os.environ.get('SPOOF_DEVICE', ''),
+              "PRODUCT": os.environ.get('SPOOF_PRODUCT', ''),
+              "FINGERPRINT": os.environ.get('SPOOF_FINGERPRINT', ''),
+          }
+
+          def esc(s):
+              return s.replace('\\', '\\\\').replace('"', '\\"')
+
+          set_calls = []
+          for k, v in FIELDS.items():
+              if not v:
+                  continue
+              set_calls.append(f'        const-string v0, "{k}"')
+              set_calls.append(f'        const-string v1, "{esc(v)}"')
+              set_calls.append('        invoke-static {v0, v1}, Lcom/android/internal/baikalos/AutoSpoofer;->setBuildField(Ljava/lang/String;Ljava/lang/String;)V')
+          set_body = '\n'.join(set_calls)
 
           pkg_check = []
-          if PKGS:
-              pkg_check.append('    if-nez p0, :auto_cont')
-              pkg_check.append('    goto :auto_no')
-              pkg_check.append('    :auto_cont')
-              for i, p in enumerate(PKGS):
-                  pkg_check.append(f'    const-string v1, "{p}"')
-                  pkg_check.append('    invoke-virtual {v1, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z')
-                  pkg_check.append('    move-result v1')
-                  pkg_check.append(f'    if-nez v1, :auto_yes_{i}')
-              pkg_check.append('    goto :auto_no')
-              for i in range(len(PKGS)):
-                  pkg_check.append(f'    :auto_yes_{i}')
+          pkg_check.append('    if-nez p0, :auto_cont')
+          pkg_check.append('    goto :auto_no')
+          pkg_check.append('    :auto_cont')
+          for i, p in enumerate(PKGS):
+              pkg_check.append(f'    const-string v0, "{esc(p)}"')
+              pkg_check.append('    invoke-virtual {v0, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z')
+              pkg_check.append('    move-result v0')
+              pkg_check.append(f'    if-nez v0, :auto_yes_{i}')
+          pkg_check.append('    goto :auto_no')
+          for i in range(len(PKGS)):
+              pkg_check.append(f'    :auto_yes_{i}')
           match_body = '\n'.join(pkg_check)
 
           SMALI = textwrap.dedent(f'''\
@@ -117,13 +167,11 @@ jobs:
               .source "AutoSpoofer.java"
 
 
-              # static fields
               .field private static volatile sHideDevMode:Z
 
               .field private static volatile sPreventHwKeyAttestation:Z
 
 
-              # direct methods
               .method static constructor <clinit>()V
                   .registers 1
 
@@ -160,7 +208,7 @@ jobs:
                   return v0
               .end method
 
-              .method private static setBuildField(Ljava/lang/String;Ljava/lang/String;)V
+              .method public static setBuildField(Ljava/lang/String;Ljava/lang/String;)V
                   .registers 4
 
                   :try_start_0
@@ -193,30 +241,44 @@ jobs:
                   return-void
               .end method
 
-              # this is the ONLY entry point other code calls into - it does the package
-              # check and, if matched, forces the two booleans + Build.MODEL. No Settings
-              # lookup, no Baikal profile storage, no vendor HAL, no other class touched.
-              # Logs via Log.d("AutoSpoofer", ...) so you can verify it's firing:
-              #   adb logcat -s AutoSpoofer
+              .method public static setVersionField(Ljava/lang/String;Ljava/lang/String;)V
+                  .registers 4
+
+                  :try_start_0
+                  const-class v0, Landroid/os/Build$VERSION;
+
+                  invoke-virtual {{v0, p0}}, Ljava/lang/Class;->getDeclaredField(Ljava/lang/String;)Ljava/lang/reflect/Field;
+
+                  move-result-object v0
+
+                  const/4 v1, 0x1
+
+                  invoke-virtual {{v0, v1}}, Ljava/lang/reflect/Field;->setAccessible(Z)V
+
+                  const/4 v1, 0x0
+
+                  invoke-virtual {{v0, v1, p1}}, Ljava/lang/reflect/Field;->set(Ljava/lang/Object;Ljava/lang/Object;)V
+
+                  const/4 p1, 0x0
+
+                  invoke-virtual {{v0, p1}}, Ljava/lang/reflect/Field;->setAccessible(Z)V
+                  :try_end_12
+                  .catch Ljava/lang/Throwable; {{:try_start_0 .. :try_end_12}} :catch_13
+
+                  goto :goto_15
+
+                  :catch_13
+                  move-exception p1
+
+                  :goto_15
+                  return-void
+              .end method
+
               .method public static maybeAutoSpoof(Ljava/lang/String;)V
                   .registers 3
 
-                  const-string v1, "AutoSpoofer"
-                  const-string v2, "maybeAutoSpoof called"
-                  invoke-static {{v1, v2}}, Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I
-
-              {match_body if PKGS else "    goto :auto_yes_force"}
-
-                  :auto_no
-                  const-string v1, "AutoSpoofer"
-                  const-string v2, "package did not match, no spoof applied"
-                  invoke-static {{v1, v2}}, Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I
-                  return-void
-
-              {":auto_yes_force" if not PKGS else ""}
-                  const-string v1, "AutoSpoofer"
-                  const-string v2, "package MATCHED, forcing spoof now"
-                  invoke-static {{v1, v2}}, Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I
+              {match_body}
+              {set_body}
 
                   const/4 v0, 0x1
 
@@ -224,12 +286,9 @@ jobs:
 
                   sput-boolean v0, Lcom/android/internal/baikalos/AutoSpoofer;->sPreventHwKeyAttestation:Z
 
-                  const-string v0, "MODEL"
+                  return-void
 
-                  const-string v1, "{MODEL}"
-
-                  invoke-static {{v0, v1}}, Lcom/android/internal/baikalos/AutoSpoofer;->setBuildField(Ljava/lang/String;Ljava/lang/String;)V
-
+                  :auto_no
                   return-void
               .end method
           ''')
@@ -238,19 +297,25 @@ jobs:
           os.makedirs(out_dir, exist_ok=True)
           with open(os.path.join(out_dir, 'AutoSpoofer.smali'), 'w') as f:
               f.write(SMALI)
-          print('STAGE C: wrote self-contained AutoSpoofer.smali (with logcat markers), forcing for:', PKGS or 'ALL APPS')
+          active_fields = {k: v for k, v in FIELDS.items() if v}
+          print('STAGE C: wrote AutoSpoofer.smali')
+          print('  Packages:', PKGS)
+          print('  Fields to spoof:', json.dumps(active_fields, indent=2))
           PYEOF
           python3 gen_autospoofer.py
 
           java -jar ../tools/smali.jar a --api "$API_LEVEL" tgt_smali -o "$D"
-          python3 -c "
-          import struct
-          d=open('$D','rb').read()
-          print('classes4 methods', struct.unpack('<I',d[88:92])[0], 'fields', struct.unpack('<I',d[80:84])[0])
-          "
+
+          java -jar ../tools/baksmali.jar d --api "$API_LEVEL" "$D" -o /tmp/autospoofer_verify
+          if grep -q "invoke-virtual {p0, p0}" /tmp/autospoofer_verify/com/android/internal/baikalos/AutoSpoofer.smali; then
+            echo "::error::register collision detected in generated AutoSpoofer - comparison folds to self, logic is broken"
+            exit 1
+          fi
+          echo "VERIFIED: no register collision, package comparisons reference the real argument correctly"
+
           ls -lh "$D"
           rm -rf dex_in tgt_smali
-          
+
       - name: "STAGE A: Instrumentation -> AutoSpoofer hook (classes.dex ONLY)"
         if: ${{ inputs.enable_instr == true }}
         run: |
@@ -302,15 +367,10 @@ jobs:
               raise SystemExit('::error::newApplication signature not found (check exact signature on this ROM)')
 
           old_regs = int(m.group(3))
-          # CRITICAL: tmp must be a genuinely free LOCAL register, not just
-          # "old total register count". After bumping .registers, parameter
-          # registers shift up to the top; using the old TOTAL as the new
-          # temp index lands inside that shifted parameter range and silently
-          # overwrites a real parameter (this was the actual bootloop cause).
-          param_regs = count_param_regs('Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;') + 1  # +1 = implicit 'this' (instance method)
+          param_regs = count_param_regs('Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Context;') + 1
           old_locals = old_regs - param_regs
           new_regs = old_regs + 1
-          tmp = old_locals  # first newly-available, genuinely free local register
+          tmp = old_locals
 
           header = m.group(1) + f'    .registers {new_regs}\n'
           code = (
@@ -393,10 +453,10 @@ jobs:
                   print(f'::warning::signature not found, skipping: {sig}')
                   continue
               old_regs = int(m.group(3))
-              param_regs = count_param_regs(param_desc) + 1  # +1 = implicit 'this' (instance method)
+              param_regs = count_param_regs(param_desc) + 1
               old_locals = old_regs - param_regs
               new_regs = old_regs + 2
-              t1, t2 = old_locals, old_locals + 1  # two genuinely free local registers
+              t1, t2 = old_locals, old_locals + 1
 
               code = (
                   f'    .registers {new_regs}\n'
