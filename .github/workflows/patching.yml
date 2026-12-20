@@ -57,7 +57,7 @@ on:
       spoof_fingerprint:
         description: "Build.FINGERPRINT to spoof (blank = don't touch)"
         type: string
-        default: ""
+        default: "google/raven/raven:12/SD1A.210817.036/7805805:user/release-keys"
 
 permissions:
   contents: read
