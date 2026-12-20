@@ -81,7 +81,8 @@ jobs:
           echo "== dex entries =="
           unzip -Z1 framework.jar | grep '\.dex$' | sort
 
-      - name: "STAGE C: write a brand-new, fully self-contained AutoSpoofer class (classes4.dex ONLY, zero Baikal/vendor dependencies)"
+      - name: "STAGE C: write a brand-new, fully self-contained AutoSpoofer class (classes4.dex ONLY, zero Baikal/vendor dependencies, with logcat markers)"
+        if: ${{ inputs.enable_spoof == true }}
         run: |
           set -e
           cd work
@@ -195,15 +196,28 @@ jobs:
               # this is the ONLY entry point other code calls into - it does the package
               # check and, if matched, forces the two booleans + Build.MODEL. No Settings
               # lookup, no Baikal profile storage, no vendor HAL, no other class touched.
+              # Logs via Log.d("AutoSpoofer", ...) so you can verify it's firing:
+              #   adb logcat -s AutoSpoofer
               .method public static maybeAutoSpoof(Ljava/lang/String;)V
-                  .registers 2
+                  .registers 3
+
+                  const-string v1, "AutoSpoofer"
+                  const-string v2, "maybeAutoSpoof called"
+                  invoke-static {{v1, v2}}, Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I
 
               {match_body if PKGS else "    goto :auto_yes_force"}
 
                   :auto_no
+                  const-string v1, "AutoSpoofer"
+                  const-string v2, "package did not match, no spoof applied"
+                  invoke-static {{v1, v2}}, Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I
                   return-void
 
               {":auto_yes_force" if not PKGS else ""}
+                  const-string v1, "AutoSpoofer"
+                  const-string v2, "package MATCHED, forcing spoof now"
+                  invoke-static {{v1, v2}}, Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I
+
                   const/4 v0, 0x1
 
                   sput-boolean v0, Lcom/android/internal/baikalos/AutoSpoofer;->sHideDevMode:Z
@@ -224,7 +238,7 @@ jobs:
           os.makedirs(out_dir, exist_ok=True)
           with open(os.path.join(out_dir, 'AutoSpoofer.smali'), 'w') as f:
               f.write(SMALI)
-          print('STAGE C: wrote self-contained AutoSpoofer.smali, forcing for:', PKGS or 'ALL APPS')
+          print('STAGE C: wrote self-contained AutoSpoofer.smali (with logcat markers), forcing for:', PKGS or 'ALL APPS')
           PYEOF
           python3 gen_autospoofer.py
 
@@ -236,7 +250,7 @@ jobs:
           "
           ls -lh "$D"
           rm -rf dex_in tgt_smali
-
+          
       - name: "STAGE A: Instrumentation -> AutoSpoofer hook (classes.dex ONLY)"
         if: ${{ inputs.enable_instr == true }}
         run: |
